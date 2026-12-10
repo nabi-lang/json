@@ -15,7 +15,7 @@ streaming tokenizer for large inputs, typed conversion with
 nabi add json
 ```
 
-Needs Nabi 0.1 or later.
+Needs Nabi 0.2 or later.
 
 ## Usage
 
