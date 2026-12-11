@@ -2,7 +2,7 @@
 //! (all of it for a `str`, chunks for a reader) and yields `Event`s,
 //! checking the grammar as it goes; `parse` builds a `Value` from them.
 
-use pkg::{Value, JsonError};
+use pkg::{JsonError, Value};
 use core::collections::SliceMut;
 use core::io::IoError;
 

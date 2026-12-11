@@ -16,7 +16,7 @@ mod lemire;
 mod parser;
 mod powers;
 
-pub use read::{Event, Tokenizer, MAX_DEPTH};
+pub use read::{Event, MAX_DEPTH, Tokenizer};
 
 /// A JSON value. Integers without a fraction or exponent are exact
 /// (`Int`); other numbers are `Float`. Objects keep insertion order; a
