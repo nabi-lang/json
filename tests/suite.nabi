@@ -1,7 +1,7 @@
 // Tests: JSONTestSuite (tests/jsontestsuite.txt), round trips, errors,
 // JSON Pointer, typed decode / encode.
 
-use pkg::{Value, JsonError, Event, Tokenizer};
+use pkg::{Event, JsonError, Tokenizer, Value};
 use core::collections::SliceMut;
 use core::io::IoError;
 use std::fs;
