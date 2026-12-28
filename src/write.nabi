@@ -24,10 +24,10 @@ pub fn value(out: StrBuf, v: Value, indent: usize, level: usize) {
             for x in xs {
                 if !first { out.push(','); }
                 first = false;
-                newline(out, indent, level + 1);
+                if indent > 0 { newline(out, indent, level + 1); }
                 value(out, x, indent, level + 1);
             }
-            newline(out, indent, level);
+            if indent > 0 { newline(out, indent, level); }
             out.push(']');
         },
         Value::Object(m) => {
@@ -40,12 +40,12 @@ pub fn value(out: StrBuf, v: Value, indent: usize, level: usize) {
             for (k, x) in m {
                 if !first { out.push(','); }
                 first = false;
-                newline(out, indent, level + 1);
+                if indent > 0 { newline(out, indent, level + 1); }
                 string(out, k);
                 out.push_str(if indent > 0 { ": " } else { ":" });
                 value(out, x, indent, level + 1);
             }
-            newline(out, indent, level);
+            if indent > 0 { newline(out, indent, level); }
             out.push('}');
         },
     }
@@ -53,8 +53,8 @@ pub fn value(out: StrBuf, v: Value, indent: usize, level: usize) {
 
 const SPACES: str = "                                                                ";
 
+/// A new line, `level` times `indent` (not 0) spaces in.
 fn newline(out: StrBuf, indent: usize, level: usize) {
-    if indent == 0 { return; }
     out.push('\n');
     let n = indent * level;
     while n > 0 {
