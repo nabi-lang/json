@@ -2,6 +2,10 @@
 
 All notable changes to this package. Versions follow semver, independent of the Nabi toolchain.
 
+## 0.2.1 (2026-12-28)
+
+- Compact output is written about 10% faster.
+
 ## 0.2.0 (2026-12-10)
 
 - Builds with the Nabi 0.2 series (`toolchain: "0.2"`). Projects on 0.1
