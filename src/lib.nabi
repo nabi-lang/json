@@ -1,7 +1,8 @@
 //! JSON (RFC 8259). `parse` reads a document into a `Value`, `to_str`
 //! / `to_pretty` write one, and `ToJson` / `FromJson` (with
 //! `#[derive(Json)]`) map Nabi types to and from `Value`, as std's
-//! `nabion` does for NABION. `Tokenizer` reads large inputs as a stream of
+//! `nabion` does for NABION; derived and built-in types skip the `Value`
+//! between a type and its text. `Tokenizer` reads large inputs as a stream of
 //! `Event`s.
 //!
 //! Decode errors carry a JSON Pointer `path` (`/servers/1/port`);
@@ -15,8 +16,11 @@ mod convert;
 mod lemire;
 mod parser;
 mod powers;
+mod scan;
 
+pub use parser::{JsonReader, JsonRetry};
 pub use read::{Event, MAX_DEPTH, Tokenizer};
+pub use write::JsonWriter;
 
 /// A JSON value. Integers without a fraction or exponent are exact
 /// (`Int`); other numbers are `Float`. Objects keep insertion order; a
@@ -34,18 +38,14 @@ pub enum Value {
 
 impl Value {
     /// Compact text. Panics on a NaN / infinite float.
-    pub fn to_str(self) -> str {
-        let out = StrBuf::new();
-        write::value(out, self, 0, 0);
-        out.to_str()
-    }
+    pub fn to_str(self) -> str { self.to_pretty(0) }
 
     /// Text with each member on its own line, `indent` spaces per level
     /// (`0` is `to_str`).
     pub fn to_pretty(self, indent: usize) -> str {
-        let out = StrBuf::new();
-        write::value(out, self, indent, 0);
-        out.to_str()
+        let w = JsonWriter::new(indent);
+        w.value(self);
+        w.finish()
     }
 
     /// What kind of value this is, for messages.
@@ -232,14 +232,38 @@ impl Debug for JsonError {
 
 impl Error for JsonError {}
 
-/// A Nabi value as JSON.
+/// A Nabi value as JSON. `to_json` is enough; `write_json` is there for
+/// speed.
 pub trait ToJson {
     fn to_json(self) -> Value;
+
+    /// Write `self` as the next value of a document: what `to_str` and
+    /// `to_pretty` call. It must write what `to_json` gives. The derive and
+    /// the built-in types write straight into the text; a type without
+    /// its own goes through `to_json`.
+    fn write_json(self, w: JsonWriter) { w.value(self.to_json()); }
+
+    /// The object key for `self`, or `none` to take it from `to_json`.
+    /// A type gives its own only if no two of its values have the same
+    /// key: a `Dict` then writes its keys as they come.
+    fn json_key(self) -> str | none { none }
 }
 
 /// A Nabi value from JSON; the target type decides how `v` reads.
+/// `from_json` is enough; `read_json` is there for speed.
 pub trait FromJson {
     fn from_json(v: Value) throws (JsonError) -> Self;
+
+    /// Read the next value of a document: what `from_str` calls. It must
+    /// give what `from_json` gives, or an error. On any error `from_str`
+    /// reads the document again through `from_json`, so the message and
+    /// the position are those of `from_json`, which may run twice. The
+    /// derive and the built-in types read straight from the text; a type
+    /// without its own goes through `from_json`.
+    fn read_json(r: JsonReader) throws (JsonRetry) -> Self {
+        let v = try r.value();
+        try Self::from_json(v) catch _ { throw JsonRetry; }
+    }
 
     /// An object member of this type that the document leaves out: an
     /// error, except `T | none` (`none`).
@@ -262,14 +286,29 @@ pub fn parse_tokens(t: Tokenizer) throws (JsonError) -> Value {
 }
 
 /// `x` as compact JSON. Panics on a NaN / infinite float.
-pub fn to_str<T: ToJson>(x: T) -> str { x.to_json().to_str() }
+pub fn to_str<T: ToJson>(x: T) -> str { text(x, 0) }
 
 /// `x` as JSON indented by 2 spaces.
-pub fn to_pretty<T: ToJson>(x: T) -> str { x.to_json().to_pretty(2) }
+pub fn to_pretty<T: ToJson>(x: T) -> str { text(x, 2) }
 
-/// Read a document as a `T`; errors carry the `line:col` of the part
-/// that did not fit.
+fn text<T: ToJson>(x: T, indent: usize) -> str {
+    let w = JsonWriter::new(indent);
+    x.write_json(w);
+    w.finish()
+}
+
+/// Read a document as a `T`, straight from the text; errors carry the
+/// `line:col` of the part that did not fit.
 pub fn from_str<T: FromJson>(s: str) throws (JsonError) -> T {
+    let r = JsonReader::new(s);
+    let x = try T::read_json(r) catch _ { return try from_tree(s); };
+    if r.at_end() { x } else { try from_tree(s) }
+}
+
+/// `from_str` by way of a `Value`: slower, but it knows what is wrong
+/// and where.
+#[cold]
+pub(pkg) fn from_tree<T: FromJson>(s: str) throws (JsonError) -> T {
     let v = try parse(s);
     try T::from_json(v) catch e { throw read::locate(s, e); }
 }
@@ -296,6 +335,43 @@ pub(pkg) fn seg(k: str) -> str { "/" + escape_token(k) }
 
 // Derive support. The template's names resolve here, so these are
 // `pub(pkg)`; `dead_code` misses uses inside the template.
+
+/// A `T` as the next value of `r`.
+#[allow(dead_code)]
+pub(pkg) fn read_value<T: FromJson>(r: JsonReader) throws (JsonRetry) -> T { try T::read_json(r) }
+
+/// `x` as the next value of `w`.
+#[allow(dead_code)]
+pub(pkg) fn write_value<T: ToJson>(x: T, w: JsonWriter) { x.write_json(w); }
+
+/// A member read from a document, or not yet.
+#[allow(dead_code)]
+pub(pkg) enum Slot<T> {
+    Empty,
+    Full(T),
+}
+
+// The variants are not visible where the derive expands: functions are.
+#[allow(dead_code)]
+impl<T: FromJson> Slot<T> {
+    pub(pkg) fn new() -> Slot<T> { Slot::Empty }
+    pub(pkg) fn of(x: T) -> Slot<T> { Slot::Full(x) }
+
+    pub(pkg) fn is_empty(self) -> bool {
+        match self {
+            Slot::Empty => true,
+            Slot::Full(_) => false,
+        }
+    }
+
+    /// The member; `T::from_missing()` when the document left it out.
+    pub(pkg) fn take(self) throws (JsonRetry) -> T {
+        match self {
+            Slot::Full(x) => x,
+            Slot::Empty => try T::from_missing() catch _ { throw JsonRetry; },
+        }
+    }
+}
 
 /// The members read into a struct or a named variant.
 pub(pkg) struct Fields {
@@ -436,6 +512,57 @@ pub @derive {
                 };
             }
         }
+
+        fn write_json(self, w: pkg::JsonWriter) {
+            @if_struct {
+                @apply_if(@Self.is_tuple) {
+                    @for_fields {
+                        if @Self.field_count > 1 { w.item_of(@field.index); }
+                        pkg::write_value::<@field.type>(self.@field, w);
+                    }
+                    if @Self.field_count != 1 { w.end_items(@Self.field_count); }
+                }
+                @apply_if(@Self.is_unit) { w.null(); }
+                @apply_if(@Self.is_named) {
+                    w.open('{');
+                    @for_fields {
+                        if @field.index == 0 { w.first("\"@field.name\":"); } else { w.then(",\"@field.name\":"); }
+                        pkg::write_value::<@field.type>(self.@field, w);
+                    }
+                    w.close('}', @Self.field_count == 0);
+                }
+            }
+            @if_enum {
+                match self {
+                    @for_variants {
+                        @variant.pattern => {
+                            @apply_if(@variant.is_unit) { w.string(@variant.name.as_str()); }
+                            @apply_if(!@variant.is_unit) {
+                                let n = 0 @for_variant_fields { + 1 };
+                                w.open('{');
+                                w.first("\"@variant.name\":");
+                                @apply_if(@variant.is_tuple) {
+                                    @for_variant_fields {
+                                        if n > 1 { w.item_of(@field.index); }
+                                        pkg::write_value::<@field.type>(@field, w);
+                                    }
+                                    if n != 1 { w.end_items(n); }
+                                }
+                                @apply_if(@variant.is_named) {
+                                    w.open('{');
+                                    @for_variant_fields {
+                                        if @field.index == 0 { w.first("\"@field.name\":"); } else { w.then(",\"@field.name\":"); }
+                                        pkg::write_value::<@field.type>(@field, w);
+                                    }
+                                    w.close('}', n == 0);
+                                }
+                                w.close('}', false);
+                            }
+                        },
+                    }
+                }
+            }
+        }
     }
 
     @where_all(pkg::FromJson)
@@ -508,6 +635,96 @@ pub @derive {
                     }
                 }
                 throw pkg::unknown_variant(name, @Self.as_str());
+            }
+        }
+
+        fn read_json(r: pkg::JsonReader) throws (pkg::JsonRetry) -> Self {
+            @if_struct {
+                @apply_if(@Self.is_tuple) {
+                    @for_fields {
+                        if @Self.field_count > 1 { try r.item(@field.index); }
+                        let @field.binding = try pkg::read_value::<@field.type>(r);
+                    }
+                    if @Self.field_count != 1 { try r.end_items(@Self.field_count); }
+                    return @Self.pattern;
+                }
+                @apply_if(@Self.is_unit) {
+                    if !r.null() { throw pkg::JsonRetry; }
+                    return @Self;
+                }
+                @apply_if(@Self.is_named) {
+                    @for_fields { let @field.binding: pkg::Slot<@field.type> = pkg::Slot::new(); }
+                    let more = try r.open_object();
+                    while more {
+                        @for_fields {
+                            if r.at_key(@field.name.as_str()) {
+                                @field.binding = pkg::Slot::of(try pkg::read_value::<@field.type>(r));
+                                more = try r.next_member();
+                                continue;
+                            }
+                        }
+                        throw pkg::JsonRetry;
+                    }
+                    return @Self {
+                        @for_fields {
+                            @apply_if(@field.has_default) {
+                                @field: if @field.binding.is_empty() { @field.default } else { try @field.binding.take() },
+                            }
+                            @apply_if(!@field.has_default) { @field: try @field.binding.take(), }
+                        }
+                    };
+                }
+            }
+            @if_enum {
+                @for_variants {
+                    @apply_if(@variant.is_unit) {
+                        if r.at_str(@variant.name.as_str()) { return @Self.name::@variant.name; }
+                    }
+                }
+                if !try r.open_object() { throw pkg::JsonRetry; }
+                @for_variants {
+                    if r.at_key(@variant.name.as_str()) {
+                        @apply_if(@variant.is_unit) {
+                            if !r.null() { throw pkg::JsonRetry; }
+                            try r.end_variant();
+                            return @Self.name::@variant.name;
+                        }
+                        @apply_if(@variant.is_tuple) {
+                            let n = 0 @for_variant_fields { + 1 };
+                            @for_variant_fields {
+                                if n > 1 { try r.item(@field.index); }
+                                let @field.binding = try pkg::read_value::<@field.type>(r);
+                            }
+                            if n != 1 { try r.end_items(n); }
+                            try r.end_variant();
+                            return @variant.pattern;
+                        }
+                        @apply_if(@variant.is_named) {
+                            @for_variant_fields { let @field.binding: pkg::Slot<@field.type> = pkg::Slot::new(); }
+                            let more = try r.open_object();
+                            while more {
+                                @for_variant_fields {
+                                    if r.at_key(@field.name.as_str()) {
+                                        @field.binding = pkg::Slot::of(try pkg::read_value::<@field.type>(r));
+                                        more = try r.next_member();
+                                        continue;
+                                    }
+                                }
+                                throw pkg::JsonRetry;
+                            }
+                            try r.end_variant();
+                            return @Self.name::@variant.name {
+                                @for_variant_fields {
+                                    @apply_if(@field.has_default) {
+                                        @field.name: if @field.binding.is_empty() { @field.default } else { try @field.binding.take() },
+                                    }
+                                    @apply_if(!@field.has_default) { @field.name: try @field.binding.take(), }
+                                }
+                            };
+                        }
+                    }
+                }
+                throw pkg::JsonRetry;
             }
         }
     }

@@ -1,0 +1,40 @@
+// Typed values straight from text and back: 25000 flat records.
+
+use core::bench::Bench;
+use core::hint::black_box;
+
+#[derive(Json)]
+struct User { id: i64; name: str; tags: List<str>; score: f64; }
+
+fn users() -> List<User> {
+    let us: List<User> = List::new();
+    for i in 0..25000 {
+        us.push(User { id: i, name: f"user {i}", tags: ["a", f"t{i % 10}", "zz"], score: i as f64 * 0.37 });
+    }
+    us
+}
+
+#[bench]
+fn read_typed(b: Bench) {
+    let s = pkg::to_str(users());
+    b.set_bytes(s.len() as i64);
+    b.iter(|| try pkg::from_str::<List<User>>(black_box(s)) catch e { panic(f"{e}"); });
+}
+
+#[bench]
+fn write_typed(b: Bench) {
+    let us = users();
+    b.set_bytes(pkg::to_str(us).len() as i64);
+    b.iter(|| pkg::to_str(black_box(us)));
+}
+
+/// By way of a `Value`, as a type with only `from_json` is read.
+#[bench]
+fn read_by_value(b: Bench) {
+    let s = pkg::to_str(users());
+    b.set_bytes(s.len() as i64);
+    b.iter(|| {
+        let v = try pkg::parse(black_box(s)) catch e { panic(f"{e}"); };
+        try pkg::from_value::<List<User>>(v) catch e { panic(f"{e}"); }
+    });
+}

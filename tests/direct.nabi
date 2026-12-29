@@ -1,0 +1,436 @@
+// The typed fast way (`read_json`, `write_json`) against the way through
+// a `Value`: the same values, errors, positions and text, over made
+// documents, damaged ones and JSONTestSuite.
+
+use pkg::{FromJson, JsonError, JsonReader, ToJson, Value};
+use std::fs;
+
+/// A xorshift generator: the same documents on every run and target.
+struct Rng { s: List<u64>; }
+
+impl Rng {
+    fn next(self) -> u64 {
+        let x = self.s[0];
+        x ^= x << 13u64;
+        x ^= x >> 7u64;
+        x ^= x << 17u64;
+        self.s[0] = x;
+        x
+    }
+    fn below(self, n: usize) -> usize { (self.next() % (n as u64)) as usize }
+    fn one_in(self, n: usize) -> bool { self.below(n) == 0 }
+    fn pick(self, xs: List<str>) -> str { xs[self.below(xs.len())] }
+}
+
+#[derive(Json, Clone, PartialEq, Debug)]
+struct Unit;
+
+#[derive(Json, Clone, PartialEq, Debug)]
+struct Empty {}
+
+#[derive(Json, Clone, PartialEq, Debug)]
+struct Id(u64);
+
+#[derive(Json, Clone, PartialEq, Debug)]
+struct Two(i32, str | none);
+
+#[derive(Json, Clone, PartialEq, Debug)]
+struct Named<T> { type: T; 이름: T | none; }
+
+#[derive(Json, Clone, PartialEq, Debug)]
+enum Shape {
+    Dot,
+    Circle(f64),
+    Pair(i32, i32),
+    Rect { w: f64; h: f64 | none; },
+    Many(List<Shape>),
+}
+
+#[derive(Json, Clone, PartialEq, Debug)]
+struct Tree { v: i8; kids: List<Tree> = []; }
+
+/// Only `to_json` / `from_json`; it takes
+/// a number or a string and refuses some of both.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Temp { tenths: i64; }
+
+impl ToJson for Temp {
+    fn to_json(self) -> Value { Value::Str(f"{self.tenths / 10} C") }
+}
+
+impl FromJson for Temp {
+    fn from_json(v: Value) throws (JsonError) -> Temp {
+        if let s: str = v.as_str() {
+            let n = s.strip_suffix(" C") ?? throw JsonError::new("no unit");
+            return Temp { tenths: (try n.parse::<i64>() catch _ { throw JsonError::new("no number"); }) * 10 };
+        }
+        let x = v.as_f64() ?? throw JsonError::new(f"no temperature: {v.kind()}").within("/deep");
+        Temp { tenths: x.min(1e9).max(-1e9) as i64 }
+    }
+    fn from_missing() throws (JsonError) -> Temp { Temp { tenths: -1 } }
+}
+
+#[derive(Json, Clone, PartialEq, Debug)]
+struct All {
+    a: i64;
+    b: u8 = 7;
+    c: u64 | none;
+    d: f64;
+    e: f32 = 0.5;
+    s: str;
+    ch: char = 'x';
+    t: bool | none = true;
+    l: List<i32>;
+    set: Set<str> = Set::new();
+    m: Dict<str, f64>;
+    im: Dict<i32, str> = Dict::new();
+    temps: Dict<Temp, i32> = Dict::new();
+    arr: [i64; 2];
+    tup: (str, u16);
+    big: int = 5;
+    v: Value = Value::Null;
+    temp: Temp;
+    shape: Shape = Shape::Dot;
+    unit: Unit = Unit;
+    empty: Empty = Empty {};
+    id: Id = Id(1u64);
+    two: Two = Two(1, none);
+    tree: Tree | none;
+    named: Named<i16> | none;
+}
+
+const INTS: [str; 22] = ["0", "1", "-1", "7", "127", "128", "255", "256", "-128", "-129", "32767", "65535", "65536", "2147483647", "-2147483649",
+    "999999999999999999", "-999999999999999999", "9223372036854775807", "9223372036854775808", "-9223372036854775808", "18446744073709551616", "123456789012345678901234567890"];
+const FLOATS: [str; 20] = ["0.0", "-0", "-0.0", "0e5", "1.5", "0.1", "1e2", "100.0", "1E+2", "1e-7", "1e21", "1e400", "-1e400", "5e-324", "2.2250738585072014e-308",
+    "0.30000000000000004", "123456789.123456789", "1.7976931348623157e308", "9007199254740993.0", "0.000001"];
+const TEXTS: [str; 16] = ["\"\"", "\"a\"", "\"x y\"", "\"한글\"", "\"\\u00e9\"", "\"\\ud83d\\ude00\"", "\"\\ud83d\"", "\"\\ude00\"", "\"q\\\"\\\\\\/\\b\\f\\n\\r\\t\"",
+    "\"\\u0000\"", "\"\\x\"", "\"tab\t\"", "\"12 C\"", "\"7\"", "\"a long string without anything special in it, forty and more\"", "\"a long string with one thing special in it, \\n that is far in\""];
+
+fn ws(r: Rng, out: StrBuf) {
+    if r.one_in(6) { out.push_str(r.pick([" ", "\n", "\t", "\r\n  ", "    "])); }
+}
+
+fn list(r: Rng, out: StrBuf, n: usize, item: fn()) {
+    out.push('[');
+    ws(r, out);
+    for i in 0..n {
+        if i > 0 { out.push(','); }
+        ws(r, out);
+        item();
+        ws(r, out);
+    }
+    out.push(']');
+}
+
+/// An object of some of `names`, mostly in order; `value` writes one.
+fn object(r: Rng, out: StrBuf, names: List<str>, value: fn(str)) {
+    out.push('{');
+    ws(r, out);
+    let first = true;
+    let put = [ref first] |k: str, text: str| {
+        if !first { out.push(','); }
+        first = false;
+        ws(r, out);
+        out.push_str(f"\"{text}\"");
+        ws(r, out);
+        out.push(':');
+        ws(r, out);
+        value(k);
+        ws(r, out);
+    };
+    for k in names {
+        if r.one_in(100) { continue; }
+        put(k, if r.one_in(600) && k.len() > 0 && k.byte(0) < 0x80u8 { f"\\u{k.byte(0) as u32:04x}{k[1:]}" } else { k });
+        if r.one_in(100) {
+            let again = r.pick(names);
+            put(again, again);
+        }
+        if r.one_in(500) { put("a", "unknown/~"); }
+    }
+    out.push('}');
+}
+
+fn whole(r: Rng, out: StrBuf, most: i64) {
+    if r.one_in(60) { out.push_str(INTS[r.below(22)]); } else { out.push_str(f"{(r.next() % (most as u64)) as i64}"); }
+}
+
+fn fraction(r: Rng, out: StrBuf) {
+    match r.below(4) {
+        0 => out.push_str(FLOATS[r.below(20)]),
+        1 => whole(r, out, 1000),
+        2 => out.push_str(f"{r.below(100000)}.{r.below(1000)}"),
+        _ => out.push_str(f"{f64::from_bits(r.next() & 0x7FDFFFFFFFFFFFFFu64):e}"),
+    }
+}
+
+fn text(r: Rng, out: StrBuf) {
+    if r.one_in(3) { out.push_str(f"\"user {r.below(1000)}\""); } else if r.one_in(12) { out.push_str(TEXTS[r.below(16)]); } else { out.push_str(TEXTS[r.below(6)]); }
+}
+
+/// Any value.
+fn any_value(r: Rng, out: StrBuf, depth: i32) {
+    match r.below(if depth > 0 { 9usize } else { 7 }) {
+        0 => out.push_str("null"),
+        1 => out.push_str("true"),
+        2 => out.push_str("false"),
+        3 => out.push_str(INTS[r.below(22)]),
+        4 => fraction(r, out),
+        5 | 6 => text(r, out),
+        7 => list(r, out, r.below(4), || any_value(r, out, depth - 1)),
+        _ => object(r, out, ["a", "b", "x y", "é"][:r.below(5)].to_list(), |_| any_value(r, out, depth - 1)),
+    }
+}
+
+fn shape(r: Rng, out: StrBuf, depth: i32) {
+    match r.below(if depth > 0 { 8usize } else { 6 }) {
+        0 => out.push_str("\"Dot\""),
+        1 => out.push_str(if r.one_in(2) { "{\"Dot\": null}" } else { "{ \"Pair\": [1, 2]}" }),
+        2 if r.one_in(4) => out.push_str(r.pick(["{\"Dot\": 1}", "\"Circle\"", "\"Square\"", "{}", "{\"Dot\":null,\"Dot\":null}", "{\"D\\u006ft\":null}", "\"D\\u006ft\"", "{\"Dot\":1,\"Circle\":2}", "[]"])),
+        2 => object(r, out, ["Circle"], |_| fraction(r, out)),
+        3 | 4 => object(r, out, ["Pair"], |_| list(r, out, if r.one_in(20) { r.below(4) } else { 2 }, || whole(r, out, 100))),
+        5 => object(r, out, ["Rect"], |_| object(r, out, ["w", "h"], |_| fraction(r, out))),
+        _ => object(r, out, ["Many"], |_| list(r, out, r.below(4), || shape(r, out, depth - 1))),
+    }
+}
+
+fn tree(r: Rng, out: StrBuf, depth: i32) {
+    object(r, out, if depth > 0 { ["v", "kids"] } else { ["v"] }, |k| {
+        if k == "v" { whole(r, out, 127); } else { list(r, out, r.below(4), || tree(r, out, depth - 1)); }
+    });
+}
+
+fn all(r: Rng, out: StrBuf) {
+    let names = ["a", "b", "c", "d", "e", "s", "ch", "t", "l", "set", "m", "im", "temps", "arr", "tup", "big", "v", "temp", "shape", "unit", "empty", "id", "two", "tree", "named"];
+    object(r, out, names, |k| {
+        if r.one_in(150) { return any_value(r, out, 2); }
+        match k {
+            "a" => whole(r, out, 1000000000000),
+            "b" => whole(r, out, 255),
+            "c" => if r.one_in(3) { out.push_str("null"); } else { whole(r, out, 99999); },
+            "d" | "e" => fraction(r, out),
+            "s" => text(r, out),
+            "ch" => out.push_str(r.pick(["\"a\"", "\"한\"", "\"\\n\"", "\"\\u00e9\"", if r.one_in(9) { "\"ab\"" } else { "\"z\"" }])),
+            "t" => out.push_str(r.pick(["null", "true", "false"])),
+            "l" => list(r, out, r.below(6), || whole(r, out, 70000)),
+            "set" => list(r, out, r.below(6), || text(r, out)),
+            "m" => object(r, out, ["cpu", "mem", "a/b", "m~n", ""][:r.below(6)].to_list(), |_| fraction(r, out)),
+            "im" => object(r, out, ["7", if r.one_in(9) { "07" } else { "8" }, "-1", "12", if r.one_in(9) { "z" } else { "3" }, "9"][:r.below(7)].to_list(), |_| text(r, out)),
+            "temps" => object(r, out, ["1 C", "2 C", if r.one_in(9) { "01 C" } else { "4 C" }, if r.one_in(9) { "C" } else { "15" }][:r.below(5)].to_list(), |_| whole(r, out, 9)),
+            "arr" => list(r, out, if r.one_in(40) { r.below(4) } else { 2 }, || whole(r, out, 100)),
+            "tup" => {
+                out.push('[');
+                text(r, out);
+                out.push(',');
+                whole(r, out, 65535);
+                out.push_str(if r.one_in(60) { ",1]" } else { "]" });
+            },
+            "big" => out.push_str(INTS[r.below(22)]),
+            "v" => any_value(r, out, 3),
+            "temp" => out.push_str(r.pick(["12.5", "7", "\"40 C\"", "\"1 C\"", if r.one_in(9) { "\"40\"" } else { "0" }, if r.one_in(9) { "[]" } else { "-3" }])),
+            "shape" => shape(r, out, 3),
+            "unit" => out.push_str("null"),
+            "empty" => out.push_str("{}"),
+            "id" => whole(r, out, 1000),
+            "two" => {
+                out.push('[');
+                whole(r, out, 9);
+                out.push_str(r.pick([",null]", ",\"x\"]", " , \"y\" ]"]));
+            },
+            "tree" => if r.one_in(4) { out.push_str("null"); } else { tree(r, out, 3); },
+            _ => object(r, out, ["type", "이름"], |_| whole(r, out, 30000)),
+        }
+    });
+}
+
+/// `s` with one or two small damages.
+fn damaged(r: Rng, s: str) -> str {
+    for _ in 0..1 + r.below(2) {
+        let i = s.floor_char_boundary(r.below(s.len() + 1));
+        let j = s.ceil_char_boundary((i + r.below(3)).min(s.len()));
+        s = match r.below(8) {
+            0 => s[:i],
+            1 | 2 => s[:i] + s[j:],
+            3 => s[:j] + s[i:],
+            _ => s[:i] + r.pick(["\"", "\\", ",", ":", "[", "]", "{", "}", "0", "9", "-", ".", "e", " ", "\n", "\0", "null", "true", "x", "é", "1e5"]) + s[j:],
+        };
+    }
+    s
+}
+
+/// What reading `s` gives, as text: the value or the whole error.
+fn shown<T: Debug>(read: fn(str) throws (JsonError) -> T, s: str) -> str {
+    let x = try read(s) catch e { return f"error {e} | {e.line()}:{e.col()} | {e.path()}"; };
+    f"{x:?}"
+}
+
+/// Both ways agree on `s` as a `T`, and on writing what it holds. True
+/// when the fast way took it.
+fn agree<T: FromJson + ToJson + Debug>(s: str) -> bool {
+    let want = shown(|s| try pkg::from_tree::<T>(s), s);
+    let got = shown(|s| try pkg::from_str::<T>(s), s);
+    if got != want { panic(f"{T::type_name()} from {s}\n fast: {got}\n tree: {want}"); }
+    let r = JsonReader::new(s);
+    let x = try T::read_json(r) catch _ { return false; };
+    if !r.at_end() { return false; }
+    if want.starts_with("error") { panic(f"{T::type_name()} took {s}"); }
+    // an `f32` past its range: no JSON form
+    if want.contains("inf") { return true; }
+    let text = pkg::to_str(x);
+    let v = x.to_json();
+    if text != v.to_str() { panic(f"compact: {text}\n tree: {v}"); }
+    let pretty = pkg::to_pretty(x);
+    if pretty != v.to_pretty(2) { panic(f"pretty: {pretty}\n tree: {v.to_pretty(2)}"); }
+    true
+}
+
+#[test]
+fn made_documents() {
+    let r = Rng { s: [0x2545F4914F6CDD1Du64] };
+    let fast = 0;
+    let good = 0;
+    for _ in 0..4000 {
+        let out = StrBuf::new();
+        ws(r, out);
+        all(r, out);
+        ws(r, out);
+        let s = out.to_str();
+        if agree::<All>(s) { fast += 1; }
+        if !shown(|s| try pkg::from_tree::<All>(s), s).starts_with("error") { good += 1; }
+        _ = agree::<All>(damaged(r, s));
+        _ = agree::<Value>(damaged(r, s));
+    }
+    println(f"{good} of 4000 fit, {fast} read the fast way");
+    // what falls back is rare: equal keys, escaped names
+    if good < 1000 || fast * 10 < good * 7 { panic(f"{good} fit, {fast} fast"); }
+}
+
+#[test]
+fn small_documents() {
+    let r = Rng { s: [0x9E3779B97F4A7C15u64] };
+    for _ in 0..20000 {
+        let out = StrBuf::new();
+        match r.below(3) {
+            0 => any_value(r, out, 3),
+            1 => shape(r, out, 3),
+            _ => fraction(r, out),
+        }
+        let s = out.to_str();
+        if r.one_in(3) { s = damaged(r, s); }
+        everything(s);
+    }
+}
+
+fn everything(s: str) {
+    _ = agree::<Value>(s);
+    _ = agree::<Value | none>(s);
+    _ = agree::<bool>(s);
+    _ = agree::<str>(s);
+    _ = agree::<char>(s);
+    _ = agree::<i8>(s);
+    _ = agree::<u8>(s);
+    _ = agree::<i32 | none>(s);
+    _ = agree::<u32>(s);
+    _ = agree::<i64>(s);
+    _ = agree::<u64>(s);
+    _ = agree::<int>(s);
+    _ = agree::<f64>(s);
+    _ = agree::<f32>(s);
+    _ = agree::<float>(s);
+    _ = agree::<Unit>(s);
+    _ = agree::<Empty>(s);
+    _ = agree::<Id>(s);
+    _ = agree::<Two>(s);
+    _ = agree::<Named<Value>>(s);
+    _ = agree::<Shape>(s);
+    _ = agree::<Temp>(s);
+    _ = agree::<List<Value>>(s);
+    _ = agree::<List<i64>>(s);
+    _ = agree::<Set<i64>>(s);
+    _ = agree::<[Value; 2]>(s);
+    _ = agree::<(f64,)>(s);
+    _ = agree::<(Value, Value)>(s);
+    _ = agree::<(Value, Value, Value)>(s);
+    _ = agree::<(i64, i64, i64, i64)>(s);
+    _ = agree::<(Value, Value, Value, Value, Value)>(s);
+    _ = agree::<(Value, Value, Value, Value, Value, Value)>(s);
+    _ = agree::<Dict<str, Value>>(s);
+    _ = agree::<Dict<i64, Value>>(s);
+    _ = agree::<Dict<Temp, Value>>(s);
+}
+
+#[test]
+fn listed_documents() {
+    let list = try fs::read_to_str("tests/jsontestsuite.txt") catch e { panic(f"{e}"); };
+    for line in list.lines() {
+        if line.starts_with("#") { continue; }
+        let (_, h) = line.split_once(" ") ?? (line, "");
+        let bytes: List<u8> = List::new();
+        for i in 0..h.len() / 2 { bytes.push((((try? Int::parse_radix(h[2 * i:2 * i + 2], 16u32)) ?? Int::from(0)).to_i64() ?? 0) as u8); }
+        everything(try str::from_utf8(bytes) catch _ { continue; });
+    }
+    for x in INTS { everything(x); }
+    for x in FLOATS { everything(x); }
+    for x in TEXTS { everything(x); }
+    // the depth limit, in what is typed and in what is skipped to a `Value`
+    for n in 126..131 {
+        everything("[".repeat(n) + "]".repeat(n));
+        everything("[1,".repeat(n) + "1" + "]".repeat(n));
+        everything("{\"Many\":[".repeat(n / 2) + "]}".repeat(n / 2));
+        everything("{\"Many\":[".repeat(n / 2) + "\"Dot\"" + "]}".repeat(n / 2));
+        _ = agree::<Tree>("{\"v\":1,\"kids\":[".repeat(n / 2) + "{\"v\":2}" + "]}".repeat(n / 2));
+        _ = agree::<Tree>("{\"v\":1,\"kids\":[".repeat(n / 2) + "]}".repeat(n / 2));
+    }
+}
+
+#[test]
+fn floats_as_text() {
+    // the short cuts of the writer against the shortest digits
+    let r = Rng { s: [0xD1B54A32D192ED03u64] };
+    let check = |x: f64| {
+        if !x.is_finite() { return; }
+        let a = x.abs();
+        let t = if a != 0.0 && (a < 1e-6 || a >= 1e21) { f"{x:e}" } else { f"{x}" };
+        if !t.contains(".") && !t.contains("e") { t += ".0"; }
+        if pkg::to_str(x) != t { panic(f"{pkg::to_str(x)} for {t}"); }
+    };
+    for x in [0.0, -0.0, 1.0, -1.5, 1e-6, 9.99e-7, 1e9, 1e15, 1e21, 9007199254740991.0, 9007199254740992.0, 999999999.999999, 1000000000.000001] { check(x); }
+    for _ in 0..200000 {
+        check(f64::from_bits(r.next()));
+        let n = (r.next() >> (r.below(63) as u64)) as i64;
+        let p = [1.0, 10.0, 100.0, 1000.0, 1e4, 1e5, 1e6, 1e7, 1e8][r.below(9)];
+        let x = n as f64 / p;
+        check(x);
+        check(-x);
+        check(f64::from_bits(x.to_bits() + 1u64));
+        check(n as f64 * 0.37);
+    }
+    for n in [0, 9, 10, 99999999, 100000000, 1234567890123, i64::MAX, i64::MIN, -1, -100000000] {
+        if pkg::to_str(n) != f"{n}" { panic(f"{n}"); }
+    }
+    if pkg::to_str(u64::MAX) != "18446744073709551615" { panic("u64::MAX"); }
+}
+
+/// Keys that come out equal are written once, the last value in the
+/// first place.
+#[test]
+fn equal_keys() {
+    let m: Dict<Temp, i32> = Dict::new();
+    m.insert(Temp { tenths: 10 }, 1);
+    m.insert(Temp { tenths: 20 }, 2);
+    m.insert(Temp { tenths: 11 }, 3);
+    let t = pkg::to_str(m);
+    if t != "{\"1 C\":3,\"2 C\":2}" { panic(t); }
+}
+
+/// The error of the last text for a key counts, and only that one.
+#[test]
+fn repeated_members() {
+    for (s, want) in [
+        ("{\"v\": \"x\", \"v\": 1}", "Tree { v: 1, kids: [] }"),
+        ("{\"v\": 1, \"v\": \"x\"}", "error 1:7: expected i8, found string | 1:7 | /v"),
+        ("{\"v\": 1, \"\\u0076\": 2}", "Tree { v: 2, kids: [] }"),
+    ] {
+        let got = shown(|s| try pkg::from_str::<Tree>(s), s);
+        if got != want { panic(f"{s}: {got}"); }
+    }
+}
