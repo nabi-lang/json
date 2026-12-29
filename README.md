@@ -27,7 +27,24 @@ println(v.to_pretty(2));
 ```
 
 Derive `Json` on your own types for typed `from_str` / `to_str`, and read
-large inputs event by event with `Tokenizer`.
+large inputs event by event with `Tokenizer`:
+
+```nabi
+#[derive(json::Json)]
+struct User { id: i64; name: str; tags: List<str> = []; }
+
+let us = try json::from_str::<List<User>>("[{\"id\": 1, \"name\": \"Ada\"}]");
+println(json::to_str(us));                       // [{"id":1,"name":"Ada","tags":[]}]
+```
+
+Derived and built-in types are read straight from the text and written
+straight into it, with no `Value` between: when you know the shape of a
+document, a typed `from_str` takes about half the time of `parse` and
+a fraction of its memory. A type with a hand-written `to_json` / `from_json`
+works anywhere in them and goes through a `Value` for its own part; give it
+`write_json` / `read_json` too if that part is large. A document that does
+not fit is read again through a `Value` for the error, and so is one that
+repeats a key of a `Dict` or spells a field name with escapes (`"n\u0061me"`).
 
 `parse` reads text straight into a `Value`: strings are found with
 vectorized scans and, when they hold no escapes, share the input's

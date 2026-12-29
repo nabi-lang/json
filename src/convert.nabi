@@ -1,17 +1,22 @@
 // ToJson / FromJson for the built-in types and collections.
 
 use pkg::*;
+use pkg::parser::Num;
 
 impl ToJson for Value {
     fn to_json(self) -> Value { self }
+    fn write_json(self, w: JsonWriter) { w.value(self); }
 }
 
 impl FromJson for Value {
     fn from_json(v: Value) throws (JsonError) -> Value { v }
+    fn read_json(r: JsonReader) throws (JsonRetry) -> Value { try r.value() }
 }
 
 impl ToJson for bool {
     fn to_json(self) -> Value { Value::Bool(self) }
+    fn write_json(self, w: JsonWriter) { w.bool(self); }
+    fn json_key(self) -> str | none { if self { "true" } else { "false" } }
 }
 
 impl FromJson for bool {
@@ -21,10 +26,13 @@ impl FromJson for bool {
             _ => throw mismatch::<bool>(v),
         }
     }
+    fn read_json(r: JsonReader) throws (JsonRetry) -> bool { try r.bool() }
 }
 
 impl ToJson for str {
     fn to_json(self) -> Value { Value::Str(self) }
+    fn write_json(self, w: JsonWriter) { w.string(self); }
+    fn json_key(self) -> str | none { self }
 }
 
 impl FromJson for str {
@@ -34,11 +42,14 @@ impl FromJson for str {
             _ => throw mismatch::<str>(v),
         }
     }
+    fn read_json(r: JsonReader) throws (JsonRetry) -> str { try r.string() }
 }
 
 /// A one-character string.
 impl ToJson for char {
     fn to_json(self) -> Value { Value::Str(f"{self}") }
+    fn write_json(self, w: JsonWriter) { w.string(f"{self}"); }
+    fn json_key(self) -> str | none { f"{self}" }
 }
 
 impl FromJson for char {
@@ -55,10 +66,19 @@ impl FromJson for char {
 
 impl ToJson for Int {
     fn to_json(self) -> Value { Value::Int(self) }
+    fn write_json(self, w: JsonWriter) { w.big(self); }
+    fn json_key(self) -> str | none { f"{self}" }
 }
 
 impl FromJson for Int {
     fn from_json(v: Value) throws (JsonError) -> int { try int_of::<int>(v) }
+    fn read_json(r: JsonReader) throws (JsonRetry) -> int {
+        match try r.number() {
+            Num::Small(n) => Int::from_i64(n),
+            Num::Big(n) => n,
+            Num::Float(_) => throw JsonRetry,
+        }
+    }
 }
 
 fn int_of<T>(v: Value) throws (JsonError) -> int {
@@ -72,23 +92,38 @@ fn out_of_range<T>(n: int) -> JsonError {
     JsonError::new(f"integer {n} is out of range for {T::type_name()}")
 }
 
-// ToJson / FromJson for every integer type.
+// ToJson / FromJson for every integer type; the writer's `put`
+// takes one as a `wide`.
 #[impl_macro(json_int)] @macro {
-    (@rep[sep = ","] { @t: ty }) => {
+    (@put: ident, @wide: ty; @rep[sep = ","] { @t: ty }) => {
         @for @t {
             impl ToJson for @t {
                 fn to_json(self) -> Value { Value::Int(Int::from(self)) }
+                fn write_json(self, w: JsonWriter) { w.@put(self as @wide); }
+                fn json_key(self) -> str | none { f"{self}" }
             }
             impl FromJson for @t {
                 fn from_json(v: Value) throws (JsonError) -> @t {
                     let n = try int_of::<@t>(v);
                     try @t::try_from(n) catch _ { throw out_of_range::<@t>(n); }
                 }
+                fn read_json(r: JsonReader) throws (JsonRetry) -> @t {
+                    match try r.number() {
+                        Num::Small(n) => {
+                            let x = n as @t;
+                            if x as i64 != n || (n < 0 && @t::MIN == 0) { throw JsonRetry; }
+                            x
+                        },
+                        Num::Big(n) => try @t::try_from(n) catch _ { throw JsonRetry; },
+                        Num::Float(_) => throw JsonRetry,
+                    }
+                }
             }
         }
     }
 }
-json_int!(i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+json_int!(signed, i64; i8, i16, i32, i64, isize);
+json_int!(unsigned, u64; u8, u16, u32, u64, usize);
 
 /// A float target takes an integer too.
 fn f64_of<T>(v: Value) throws (JsonError) -> f64 {
@@ -99,32 +134,49 @@ fn f64_of<T>(v: Value) throws (JsonError) -> f64 {
     }
 }
 
+fn float_in(r: JsonReader) throws (JsonRetry) -> f64 {
+    match try r.number() {
+        Num::Float(x) => x,
+        Num::Small(n) => n as f64,
+        Num::Big(n) => n.to_f64(),
+    }
+}
+
 impl ToJson for f64 {
     fn to_json(self) -> Value { Value::Float(self) }
+    fn write_json(self, w: JsonWriter) { w.decimal(self); }
 }
 
 impl FromJson for f64 {
     fn from_json(v: Value) throws (JsonError) -> f64 { try f64_of::<f64>(v) }
+    fn read_json(r: JsonReader) throws (JsonRetry) -> f64 { try float_in(r) }
+}
+
+/// The `f64` with the shortest `f32` digits of `x` (`0.1`, not
+/// `0.10000000149011612`).
+fn widen(x: f32) -> f64 {
+    if !x.is_finite() { return x as f64; }
+    try f"{x:e}".parse::<f64>() catch _ { x as f64 }
 }
 
 impl ToJson for f32 {
-    // The shortest `f32` digits (`0.1`, not `0.10000000149011612`).
-    fn to_json(self) -> Value {
-        if !self.is_finite() { return Value::Float(self as f64); }
-        Value::Float(try f"{self:e}".parse::<f64>() catch _ { self as f64 })
-    }
+    fn to_json(self) -> Value { Value::Float(widen(self)) }
+    fn write_json(self, w: JsonWriter) { w.decimal(widen(self)); }
 }
 
 impl FromJson for f32 {
     fn from_json(v: Value) throws (JsonError) -> f32 { (try f64_of::<f32>(v)) as f32 }
+    fn read_json(r: JsonReader) throws (JsonRetry) -> f32 { (try float_in(r)) as f32 }
 }
 
 impl ToJson for Float {
     fn to_json(self) -> Value { Value::Float(self.to_f64()) }
+    fn write_json(self, w: JsonWriter) { w.decimal(self.to_f64()); }
 }
 
 impl FromJson for Float {
     fn from_json(v: Value) throws (JsonError) -> float { Float::from_f64(try f64_of::<float>(v)) }
+    fn read_json(r: JsonReader) throws (JsonRetry) -> float { Float::from_f64(try float_in(r)) }
 }
 
 impl<T: ToJson> ToJson for T | none {
@@ -132,6 +184,13 @@ impl<T: ToJson> ToJson for T | none {
         match self {
             none => Value::Null,
             x: T => x.to_json(),
+        }
+    }
+
+    fn write_json(self, w: JsonWriter) {
+        match self {
+            none => w.null(),
+            x: T => x.write_json(w),
         }
     }
 }
@@ -142,6 +201,11 @@ impl<T: FromJson> FromJson for T | none {
             Value::Null => none,
             _ => try T::from_json(v),
         }
+    }
+
+    fn read_json(r: JsonReader) throws (JsonRetry) -> T | none {
+        if r.null() { return none; }
+        try T::read_json(r)
     }
 
     fn from_missing() throws (JsonError) -> T | none { none }
@@ -160,6 +224,17 @@ impl<T: ToJson> ToJson for List<T> {
         for x in self { out.push(x.to_json()); }
         Value::Array(out)
     }
+
+    fn write_json(self, w: JsonWriter) {
+        w.open('[');
+        let first = true;
+        for x in self {
+            w.item(first);
+            first = false;
+            x.write_json(w);
+        }
+        w.close(']', first);
+    }
 }
 
 impl<T: FromJson> FromJson for List<T> {
@@ -173,6 +248,17 @@ impl<T: FromJson> FromJson for List<T> {
         }
         out
     }
+
+    fn read_json(r: JsonReader) throws (JsonRetry) -> List<T> {
+        if !try r.open_array() { return List::new(); }
+        let out: List<T> = r.room();
+        loop {
+            out.push(try T::read_json(r));
+            if !try r.next_item() { break; }
+        }
+        r.filled(out.len());
+        out
+    }
 }
 
 impl<T: ToJson + Hash> ToJson for Set<T> {
@@ -181,14 +267,28 @@ impl<T: ToJson + Hash> ToJson for Set<T> {
         for x in self { out.push(x.to_json()); }
         Value::Array(out)
     }
+
+    fn write_json(self, w: JsonWriter) {
+        w.open('[');
+        let first = true;
+        for x in self {
+            w.item(first);
+            first = false;
+            x.write_json(w);
+        }
+        w.close(']', first);
+    }
+}
+
+fn set_of<T: Hash>(xs: List<T>) -> Set<T> {
+    let out: Set<T> = Set::new();
+    for x in xs { out.insert(x); }
+    out
 }
 
 impl<T: FromJson + Hash> FromJson for Set<T> {
-    fn from_json(v: Value) throws (JsonError) -> Set<T> {
-        let out: Set<T> = Set::new();
-        for x in try List::<T>::from_json(v) { out.insert(x); }
-        out
-    }
+    fn from_json(v: Value) throws (JsonError) -> Set<T> { set_of(try List::<T>::from_json(v)) }
+    fn read_json(r: JsonReader) throws (JsonRetry) -> Set<T> { set_of(try List::<T>::read_json(r)) }
 }
 
 impl<T: ToJson, const N: usize> ToJson for [T; N] {
@@ -197,18 +297,34 @@ impl<T: ToJson, const N: usize> ToJson for [T; N] {
         for i in 0..N { out.push(self[i].to_json()); }
         Value::Array(out)
     }
+
+    fn write_json(self, w: JsonWriter) {
+        w.open('[');
+        for i in 0..N {
+            w.item(i == 0);
+            self[i].write_json(w);
+        }
+        w.close(']', N == 0);
+    }
+}
+
+fn array_of<T, const N: usize>(xs: List<T>) throws (JsonError) -> [T; N] {
+    if xs.len() != N { throw JsonError::new(f"expected {N} items, found {xs.len()}"); }
+    // Each slot takes the next item: no element is copied.
+    let i = 0;
+    [(); N].map([ref i] |_| {
+        i += 1;
+        xs[i - 1]
+    })
 }
 
 impl<T: FromJson, const N: usize> FromJson for [T; N] {
     fn from_json(v: Value) throws (JsonError) -> [T; N] {
-        let xs = try List::<T>::from_json(v);
-        if xs.len() != N { throw JsonError::new(f"expected {N} items, found {xs.len()}"); }
-        // Each slot takes the next item: no element is copied.
-        let i = 0;
-        [(); N].map([ref i] |_| {
-            i += 1;
-            xs[i - 1]
-        })
+        try array_of::<T, N>(try List::<T>::from_json(v))
+    }
+
+    fn read_json(r: JsonReader) throws (JsonRetry) -> [T; N] {
+        try array_of::<T, N>(try List::<T>::read_json(r)) catch _ { throw JsonRetry; }
     }
 
     fn from_missing() throws (JsonError) -> [T; N] {
@@ -250,6 +366,23 @@ impl<K: ToJson + Hash, V: ToJson> ToJson for Dict<K, V> {
         for (k, v) in self { out.insert(key_text(k.to_json()), v.to_json()); }
         Value::Object(out)
     }
+
+    fn write_json(self, w: JsonWriter) {
+        if let (k, _) = self.iter().next() {
+            // keys that may come out equal: only one of them is written
+            if k.json_key() is none { return w.value(self.to_json()); }
+        }
+        w.open('{');
+        let first = true;
+        for (k, v) in self {
+            w.item(first);
+            first = false;
+            w.string(k.json_key() ?? key_text(k.to_json()));
+            w.colon();
+            v.write_json(w);
+        }
+        w.close('}', first);
+    }
 }
 
 impl<K: FromJson + Hash, V: FromJson> FromJson for Dict<K, V> {
@@ -257,6 +390,21 @@ impl<K: FromJson + Hash, V: FromJson> FromJson for Dict<K, V> {
         let out: Dict<K, V> = Dict::new();
         for (k, x) in try entries_of::<Dict<K, V>>(v) {
             out.insert(try key_of::<K>(k), try from_value_at::<V>(x, seg(k)));
+        }
+        out
+    }
+
+    fn read_json(r: JsonReader) throws (JsonRetry) -> Dict<K, V> {
+        let out: Dict<K, V> = Dict::new();
+        let more = try r.open_object();
+        while more {
+            let k = try key_of::<K>(try r.key()) catch _ { throw JsonRetry; };
+            // Of equal keys the last text counts, which need not be the
+            // last member (`7`, `07`, `7`): the tree sorts that out.
+            let n = out.len();
+            out.insert(k, try V::read_json(r));
+            if out.len() == n { throw JsonRetry; }
+            more = try r.next_member();
         }
         out
     }
@@ -271,55 +419,181 @@ fn tuple_of<T>(v: Value, n: usize) throws (JsonError) -> List<Value> {
 // Tuples as arrays, up to 6 elements.
 impl<A: ToJson> ToJson for (A,) {
     fn to_json(self) -> Value { Value::Array([self.0.to_json()]) }
+    fn write_json(self, w: JsonWriter) {
+        w.item_of(0);
+        self.0.write_json(w);
+        w.end_items(1);
+    }
 }
 impl<A: FromJson> FromJson for (A,) {
     fn from_json(v: Value) throws (JsonError) -> (A,) {
         let xs = try tuple_of::<(A,)>(v, 1);
         (try from_value_at::<A>(xs[0], "/0"),)
     }
+    fn read_json(r: JsonReader) throws (JsonRetry) -> (A,) {
+        try r.item(0);
+        let a = try A::read_json(r);
+        try r.end_items(1);
+        (a,)
+    }
 }
 impl<A: ToJson, B: ToJson> ToJson for (A, B) {
     fn to_json(self) -> Value { Value::Array([self.0.to_json(), self.1.to_json()]) }
+    fn write_json(self, w: JsonWriter) {
+        w.item_of(0);
+        self.0.write_json(w);
+        w.item_of(1);
+        self.1.write_json(w);
+        w.end_items(2);
+    }
 }
 impl<A: FromJson, B: FromJson> FromJson for (A, B) {
     fn from_json(v: Value) throws (JsonError) -> (A, B) {
         let xs = try tuple_of::<(A, B)>(v, 2);
         (try from_value_at::<A>(xs[0], "/0"), try from_value_at::<B>(xs[1], "/1"))
     }
+    fn read_json(r: JsonReader) throws (JsonRetry) -> (A, B) {
+        try r.item(0);
+        let a = try A::read_json(r);
+        try r.item(1);
+        let b = try B::read_json(r);
+        try r.end_items(2);
+        (a, b)
+    }
 }
 impl<A: ToJson, B: ToJson, C: ToJson> ToJson for (A, B, C) {
     fn to_json(self) -> Value { Value::Array([self.0.to_json(), self.1.to_json(), self.2.to_json()]) }
+    fn write_json(self, w: JsonWriter) {
+        w.item_of(0);
+        self.0.write_json(w);
+        w.item_of(1);
+        self.1.write_json(w);
+        w.item_of(2);
+        self.2.write_json(w);
+        w.end_items(3);
+    }
 }
 impl<A: FromJson, B: FromJson, C: FromJson> FromJson for (A, B, C) {
     fn from_json(v: Value) throws (JsonError) -> (A, B, C) {
         let xs = try tuple_of::<(A, B, C)>(v, 3);
         (try from_value_at::<A>(xs[0], "/0"), try from_value_at::<B>(xs[1], "/1"), try from_value_at::<C>(xs[2], "/2"))
     }
+    fn read_json(r: JsonReader) throws (JsonRetry) -> (A, B, C) {
+        try r.item(0);
+        let a = try A::read_json(r);
+        try r.item(1);
+        let b = try B::read_json(r);
+        try r.item(2);
+        let c = try C::read_json(r);
+        try r.end_items(3);
+        (a, b, c)
+    }
 }
 impl<A: ToJson, B: ToJson, C: ToJson, D: ToJson> ToJson for (A, B, C, D) {
     fn to_json(self) -> Value { Value::Array([self.0.to_json(), self.1.to_json(), self.2.to_json(), self.3.to_json()]) }
+    fn write_json(self, w: JsonWriter) {
+        w.item_of(0);
+        self.0.write_json(w);
+        w.item_of(1);
+        self.1.write_json(w);
+        w.item_of(2);
+        self.2.write_json(w);
+        w.item_of(3);
+        self.3.write_json(w);
+        w.end_items(4);
+    }
 }
 impl<A: FromJson, B: FromJson, C: FromJson, D: FromJson> FromJson for (A, B, C, D) {
     fn from_json(v: Value) throws (JsonError) -> (A, B, C, D) {
         let xs = try tuple_of::<(A, B, C, D)>(v, 4);
         (try from_value_at::<A>(xs[0], "/0"), try from_value_at::<B>(xs[1], "/1"), try from_value_at::<C>(xs[2], "/2"), try from_value_at::<D>(xs[3], "/3"))
     }
+    fn read_json(r: JsonReader) throws (JsonRetry) -> (A, B, C, D) {
+        try r.item(0);
+        let a = try A::read_json(r);
+        try r.item(1);
+        let b = try B::read_json(r);
+        try r.item(2);
+        let c = try C::read_json(r);
+        try r.item(3);
+        let d = try D::read_json(r);
+        try r.end_items(4);
+        (a, b, c, d)
+    }
 }
 impl<A: ToJson, B: ToJson, C: ToJson, D: ToJson, E: ToJson> ToJson for (A, B, C, D, E) {
     fn to_json(self) -> Value { Value::Array([self.0.to_json(), self.1.to_json(), self.2.to_json(), self.3.to_json(), self.4.to_json()]) }
+    fn write_json(self, w: JsonWriter) {
+        w.item_of(0);
+        self.0.write_json(w);
+        w.item_of(1);
+        self.1.write_json(w);
+        w.item_of(2);
+        self.2.write_json(w);
+        w.item_of(3);
+        self.3.write_json(w);
+        w.item_of(4);
+        self.4.write_json(w);
+        w.end_items(5);
+    }
 }
 impl<A: FromJson, B: FromJson, C: FromJson, D: FromJson, E: FromJson> FromJson for (A, B, C, D, E) {
     fn from_json(v: Value) throws (JsonError) -> (A, B, C, D, E) {
         let xs = try tuple_of::<(A, B, C, D, E)>(v, 5);
         (try from_value_at::<A>(xs[0], "/0"), try from_value_at::<B>(xs[1], "/1"), try from_value_at::<C>(xs[2], "/2"), try from_value_at::<D>(xs[3], "/3"), try from_value_at::<E>(xs[4], "/4"))
     }
+    fn read_json(r: JsonReader) throws (JsonRetry) -> (A, B, C, D, E) {
+        try r.item(0);
+        let a = try A::read_json(r);
+        try r.item(1);
+        let b = try B::read_json(r);
+        try r.item(2);
+        let c = try C::read_json(r);
+        try r.item(3);
+        let d = try D::read_json(r);
+        try r.item(4);
+        let e = try E::read_json(r);
+        try r.end_items(5);
+        (a, b, c, d, e)
+    }
 }
 impl<A: ToJson, B: ToJson, C: ToJson, D: ToJson, E: ToJson, F: ToJson> ToJson for (A, B, C, D, E, F) {
     fn to_json(self) -> Value { Value::Array([self.0.to_json(), self.1.to_json(), self.2.to_json(), self.3.to_json(), self.4.to_json(), self.5.to_json()]) }
+    fn write_json(self, w: JsonWriter) {
+        w.item_of(0);
+        self.0.write_json(w);
+        w.item_of(1);
+        self.1.write_json(w);
+        w.item_of(2);
+        self.2.write_json(w);
+        w.item_of(3);
+        self.3.write_json(w);
+        w.item_of(4);
+        self.4.write_json(w);
+        w.item_of(5);
+        self.5.write_json(w);
+        w.end_items(6);
+    }
 }
 impl<A: FromJson, B: FromJson, C: FromJson, D: FromJson, E: FromJson, F: FromJson> FromJson for (A, B, C, D, E, F) {
     fn from_json(v: Value) throws (JsonError) -> (A, B, C, D, E, F) {
         let xs = try tuple_of::<(A, B, C, D, E, F)>(v, 6);
         (try from_value_at::<A>(xs[0], "/0"), try from_value_at::<B>(xs[1], "/1"), try from_value_at::<C>(xs[2], "/2"), try from_value_at::<D>(xs[3], "/3"), try from_value_at::<E>(xs[4], "/4"), try from_value_at::<F>(xs[5], "/5"))
+    }
+    fn read_json(r: JsonReader) throws (JsonRetry) -> (A, B, C, D, E, F) {
+        try r.item(0);
+        let a = try A::read_json(r);
+        try r.item(1);
+        let b = try B::read_json(r);
+        try r.item(2);
+        let c = try C::read_json(r);
+        try r.item(3);
+        let d = try D::read_json(r);
+        try r.item(4);
+        let e = try E::read_json(r);
+        try r.item(5);
+        let f = try F::read_json(r);
+        try r.end_items(6);
+        (a, b, c, d, e, f)
     }
 }

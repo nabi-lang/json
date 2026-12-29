@@ -1,12 +1,13 @@
-//! A parser straight from text to `Value`, without events: the fast
-//! path of `parse`. It accepts exactly what `Tokenizer` accepts and
-//! builds the same `Value`; on any error it gives up (`none`) and
-//! `parse` reads the text again with the tokenizer for the message and
-//! position.
+//! `JsonReader`: from text straight to a `Value` or a typed value,
+//! without events. It accepts exactly what `Tokenizer` accepts and builds
+//! the same values. Its errors say nothing: on any of them `parse` and
+//! `from_str` start over with the tokenizer and the tree, which know the
+//! message and the position.
 
 use pkg::Value;
 use pkg::lemire::eisel_lemire;
 use pkg::read::MAX_DEPTH;
+use pkg::scan::special;
 
 const QUOTE: u8 = 0x22u8;
 const BSLASH: u8 = 0x5Cu8;
@@ -14,23 +15,48 @@ const BSLASH: u8 = 0x5Cu8;
 /// Powers of ten a `f64` holds exactly.
 const POW10: [f64; 23] = [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22];
 
-struct Parser {
+/// A document being read by `from_str`: what `FromJson::read_json` takes
+/// its value from. Copies share the position.
+pub struct JsonReader {
     s: str;
-    i: usize;
-    /// Open containers.
-    d: usize;
-    bad: bool;
+    /// By `POS` and so on below.
+    at: List<usize>;
+}
+
+/// Where the next byte is.
+const POS: usize = 0;
+/// Open containers.
+const DEPTH: usize = 1;
+/// Lengths of the last array and the last object, at most `ROOM`: the
+/// room for the next one, as documents repeat their shapes.
+const ITEMS: usize = 2;
+const MEMBERS: usize = 3;
+const ROOM: usize = 16;
+
+/// The fast way does not fit this document: `from_str` starts over
+/// through `FromJson::from_json`, which knows why.
+#[derive(Clone, PartialEq, Debug)]
+pub struct JsonRetry;
+
+impl Display for JsonRetry {
+    fn fmt(self, ref f: Formatter) throws (FmtError) { try f.write_str("the document must be read through `from_json`") }
+}
+
+impl Error for JsonRetry {}
+
+/// A number as the document spells it.
+pub(pkg) enum Num {
+    /// An integer of at most 18 digits.
+    Small(i64),
+    Big(int),
+    Float(f64),
 }
 
 /// `s` as one document, or `none` when it is not valid JSON.
 pub(pkg) fn parse(s: str) -> Value | none {
-    let p = Parser { s: s, i: 0, d: 0, bad: false };
-    p.ws();
-    let v = p.value();
-    if p.bad { return none; }
-    p.ws();
-    if p.i != s.len() { return none; }
-    v
+    let r = JsonReader::new(s);
+    let v = try r.value() catch _ { return none; };
+    if r.at_end() { v } else { none }
 }
 
 fn is_digit(b: u8) -> bool { b >= 0x30u8 && b <= 0x39u8 }
@@ -42,203 +68,259 @@ fn hex_digit(b: u8) -> u32 {
     0xFFFFFFFFu32
 }
 
-/// The first `"`, `\` or control byte in `b[at..]`, or `b.len()`.
-fn special(b: Slice<u8>, at: usize) -> usize {
+/// Where white space from `i` on ends.
+fn past_space(s: str, i: usize) -> usize {
+    let b = s.as_bytes();
     let n = b.len();
-    if at >= n { return n; }
-    // a loop over a whole slice from 0 is the form the compiler vectorizes
-    let s = b[at:n];
-    let k = s.len();
-    let i = 0usize;
-    while i < k {
-        let c = s[i];
-        if (c == QUOTE) | (c == BSLASH) | (c < 0x20u8) { return at + i; }
+    while i < n {
+        let c = b[i];
+        if c != 0x20u8 && c != 0x0Au8 && c != 0x0Du8 && c != 0x09u8 { break; }
         i += 1;
     }
-    n
+    i
 }
 
-impl Parser {
-    fn ws(ref self) {
-        let b = self.s.as_bytes();
-        let n = b.len();
-        let i = self.i;
-        // runs are short (`, `, a newline and an indent): a vectorized
-        // scan costs more than it saves
-        while i < n {
-            let c = b[i];
-            if c != 0x20u8 && c != 0x0Au8 && c != 0x0Du8 && c != 0x09u8 { break; }
-            i += 1;
+impl JsonReader {
+    /// At the first value of `s`.
+    pub(pkg) fn new(s: str) -> JsonReader {
+        let r = JsonReader { s: s, at: [0, 0, 4, 4] };
+        r.ws();
+        r
+    }
+
+    /// Only white space is left.
+    pub(pkg) fn at_end(self) -> bool {
+        self.ws();
+        self.at[POS] == self.s.len()
+    }
+
+    /// The next value, whatever it is.
+    pub fn value(self) throws (JsonRetry) -> Value {
+        let c = self.peek();
+        if c == QUOTE { return Value::Str(try self.string()); }
+        if c == 0x7Bu8 { return try self.object(); }
+        if c == 0x5Bu8 { return try self.array(); }
+        if c == 0x74u8 || c == 0x66u8 { return Value::Bool(try self.bool()); }
+        if c == 0x6Eu8 && self.null() { return Value::Null; }
+        match try self.number() {
+            Num::Small(n) => Value::Int(Int::from_i64(n)),
+            Num::Big(n) => Value::Int(n),
+            Num::Float(x) => Value::Float(x),
         }
-        self.i = i;
     }
 
-    fn fail(ref self) -> Value {
-        self.bad = true;
-        Value::Null
-    }
-
-    fn value(ref self) -> Value {
-        let b = self.s.as_bytes();
-        let i = self.i;
-        if i >= b.len() { return self.fail(); }
-        let c = b[i];
-        if c == QUOTE {
-            let t = self.string();
-            return Value::Str(t);
+    fn array(self) throws (JsonRetry) -> Value {
+        if !try self.open_array() { return Value::Array(List::new()); }
+        let xs: List<Value> = self.room();
+        loop {
+            xs.push(try self.value());
+            if !try self.next_item() { break; }
         }
-        if c == 0x7Bu8 { return self.object(); }
-        if c == 0x5Bu8 { return self.array(); }
-        if c == 0x2Du8 || is_digit(c) { return self.number(); }
-        if c == 0x74u8 { return if self.word("true") { Value::Bool(true) } else { self.fail() }; }
-        if c == 0x66u8 { return if self.word("false") { Value::Bool(false) } else { self.fail() }; }
-        if c == 0x6Eu8 { return if self.word("null") { Value::Null } else { self.fail() }; }
-        self.fail()
+        self.filled(xs.len());
+        Value::Array(xs)
     }
 
-    fn word(ref self, w: str) -> bool {
-        let n = w.len();
-        if self.i + n > self.s.len() { return false; }
-        if self.s[self.i:self.i + n] != w { return false; }
-        self.i += n;
+    fn object(self) throws (JsonRetry) -> Value {
+        if !try self.open_object() { return Value::Object(Dict::new()); }
+        let m: Dict<str, Value> = Dict::with_capacity(self.at[MEMBERS]);
+        loop {
+            let k = try self.key();
+            m.insert(k, try self.value());
+            if !try self.next_member() { break; }
+        }
+        self.at[MEMBERS] = m.len().min(ROOM);
+        Value::Object(m)
+    }
+
+    /// A list for the items of an array, `filled` once it has them.
+    pub(pkg) fn room<T>(self) -> List<T> { List::with_capacity(self.at[ITEMS]) }
+    pub(pkg) fn filled(self, n: usize) { self.at[ITEMS] = n.min(ROOM); }
+
+    /// The byte at `self.at[POS]`; 0, which starts no token, at the end.
+    #[inline(always)]
+    pub(pkg) fn peek(self) -> u8 {
+        let b = self.s.as_bytes();
+        if self.at[POS] < b.len() { b[self.at[POS]] } else { 0u8 }
+    }
+
+    /// Past white space; mostly there is none, or one space.
+    #[inline(always)]
+    fn ws(self) {
+        if self.peek() > 0x20u8 { return; }
+        self.at[POS] = past_space(self.s, self.at[POS]);
+    }
+
+    /// Past `w` when it is next.
+    #[inline(always)]
+    fn word(self, w: str) -> bool {
+        if !self.holds(self.at[POS], w) { return false; }
+        self.at[POS] += w.len();
         true
     }
 
-    /// Opens a container at `self.i`: false past the nesting limit.
-    fn open(ref self) -> bool {
-        if self.d >= MAX_DEPTH { return false; }
-        self.d += 1;
-        self.i += 1;
+    /// `w` is at `at`.
+    #[inline(always)]
+    fn holds(self, at: usize, w: str) -> bool {
+        let b = self.s.as_bytes();
+        let n = w.len();
+        if at + n > b.len() { return false; }
+        let wb = w.as_bytes();
+        let k = 0usize;
+        while k < n {
+            if b[at + k] != wb[k] { return false; }
+            k += 1;
+        }
+        true
+    }
+
+    /// Past `null` when it is next.
+    pub(pkg) fn null(self) -> bool { self.word("null") }
+
+    pub(pkg) fn bool(self) throws (JsonRetry) -> bool {
+        if self.word("true") { return true; }
+        if self.word("false") { return false; }
+        throw JsonRetry;
+    }
+
+    /// Past the opening byte `c` of a container; true when it is not
+    /// closed (by `end`) at once.
+    fn open(self, c: u8, end: u8) throws (JsonRetry) -> bool {
+        if self.peek() != c || self.at[DEPTH] >= MAX_DEPTH { throw JsonRetry; }
+        self.at[POS] += 1;
+        self.ws();
+        if self.peek() == end {
+            self.at[POS] += 1;
+            return false;
+        }
+        self.at[DEPTH] += 1;
+        true
+    }
+
+    /// After a value in a container: past a `,` (true) or `end` (false).
+    fn next(self, end: u8) throws (JsonRetry) -> bool {
+        self.ws();
+        let c = self.peek();
+        self.at[POS] += 1;
+        if c == 0x2Cu8 {
+            self.ws();
+            return true;
+        }
+        if c != end { throw JsonRetry; }
+        self.at[DEPTH] -= 1;
+        false
+    }
+
+    /// Into an array; true when an item follows.
+    #[inline(always)]
+    pub(pkg) fn open_array(self) throws (JsonRetry) -> bool { try self.open(0x5Bu8, 0x5Du8) }
+
+    /// After an item; true when another one follows.
+    #[inline(always)]
+    pub(pkg) fn next_item(self) throws (JsonRetry) -> bool { try self.next(0x5Du8) }
+
+    /// Into an object; true when a member follows.
+    #[inline(always)]
+    pub(pkg) fn open_object(self) throws (JsonRetry) -> bool { try self.open(0x7Bu8, 0x7Du8) }
+
+    /// After a member's value; true when another member follows.
+    #[inline(always)]
+    pub(pkg) fn next_member(self) throws (JsonRetry) -> bool { try self.next(0x7Du8) }
+
+    /// Before item `k` of an array of a fixed length.
+    pub(pkg) fn item(self, k: usize) throws (JsonRetry) {
+        let more = if k == 0 { try self.open_array() } else { try self.next_item() };
+        if !more { throw JsonRetry; }
+    }
+
+    /// The end of an array after its `n` items.
+    pub(pkg) fn end_items(self, n: usize) throws (JsonRetry) {
+        let more = if n == 0 { try self.open_array() } else { try self.next_item() };
+        if more { throw JsonRetry; }
+    }
+
+    /// The end of the object around a variant's payload.
+    pub(pkg) fn end_variant(self) throws (JsonRetry) {
+        if try self.next_member() { throw JsonRetry; }
+    }
+
+    /// A member's key; the reader is at its value.
+    pub(pkg) fn key(self) throws (JsonRetry) -> str {
+        if self.peek() != QUOTE { throw JsonRetry; }
+        let k = try self.string();
+        if !self.colon() { throw JsonRetry; }
+        k
+    }
+
+    #[inline(always)]
+    fn colon(self) -> bool {
+        self.ws();
+        if self.peek() != 0x3Au8 { return false; }
+        self.at[POS] += 1;
         self.ws();
         true
     }
 
-    fn array(ref self) -> Value {
-        if !self.open() { return self.fail(); }
-        let xs: List<Value> = List::new();
+    /// Past the string `w` (which needs no escapes) when it is next,
+    /// spelled without escapes.
+    #[inline(always)]
+    pub(pkg) fn at_str(self, w: str) -> bool {
         let b = self.s.as_bytes();
-        if self.i < b.len() && b[self.i] == 0x5Du8 {
-            self.i += 1;
-            self.d -= 1;
-            return Value::Array(xs);
-        }
-        loop {
-            let v = self.value();
-            if self.bad { return Value::Null; }
-            xs.push(v);
-            self.ws();
-            if self.i >= b.len() { return self.fail(); }
-            let c = b[self.i];
-            self.i += 1;
-            if c == 0x2Cu8 {
-                self.ws();
-                continue;
-            }
-            if c == 0x5Du8 { break; }
-            return self.fail();
-        }
-        self.d -= 1;
-        Value::Array(xs)
+        let end = self.at[POS] + w.len() + 1;
+        // the closing quote first: it tells most names apart
+        if end >= b.len() || b[end] != QUOTE || b[self.at[POS]] != QUOTE { return false; }
+        if !self.holds(self.at[POS] + 1, w) { return false; }
+        self.at[POS] = end + 1;
+        true
     }
 
-    fn object(ref self) -> Value {
-        if !self.open() { return self.fail(); }
-        let m: Dict<str, Value> = Dict::new();
-        let b = self.s.as_bytes();
-        if self.i < b.len() && b[self.i] == 0x7Du8 {
-            self.i += 1;
-            self.d -= 1;
-            return Value::Object(m);
-        }
-        loop {
-            if self.i >= b.len() || b[self.i] != QUOTE { return self.fail(); }
-            let k = self.string();
-            if self.bad { return Value::Null; }
-            self.ws();
-            if self.i >= b.len() || b[self.i] != 0x3Au8 { return self.fail(); }
-            self.i += 1;
-            self.ws();
-            let v = self.value();
-            if self.bad { return Value::Null; }
-            m.insert(k, v);
-            self.ws();
-            if self.i >= b.len() { return self.fail(); }
-            let c = b[self.i];
-            self.i += 1;
-            if c == 0x2Cu8 {
-                self.ws();
-                continue;
-            }
-            if c == 0x7Du8 { break; }
-            return self.fail();
-        }
-        self.d -= 1;
-        Value::Object(m)
-    }
+    /// Past the key `w` and its colon when they are next (see `at_str`).
+    pub(pkg) fn at_key(self, w: str) -> bool { self.at_str(w) && self.colon() }
 
-    /// The string whose `"` is at `self.i`; a slice of the input when it
-    /// has no escapes.
-    fn string(ref self) -> str {
+    /// A string; a slice of the input when it has no escapes.
+    pub(pkg) fn string(self) throws (JsonRetry) -> str {
+        if self.peek() != QUOTE { throw JsonRetry; }
         let s = self.s;
         let b = s.as_bytes();
-        let at = self.i + 1;
-        let j = special(b, at);
+        let at = self.at[POS] + 1;
+        let j = special(s, at);
         if j < b.len() && b[j] == QUOTE {
-            self.i = j + 1;
+            self.at[POS] = j + 1;
             return s[at:j];
         }
-        self.escaped(at, j)
+        try self.escaped(at, j)
     }
 
     /// The rest of a string from `j`, the first `\` or control byte;
     /// `at` is just after the opening quote.
-    fn escaped(ref self, at: usize, j: usize) -> str {
+    fn escaped(self, at: usize, j: usize) throws (JsonRetry) -> str {
         let s = self.s;
         let b = s.as_bytes();
         let n = b.len();
         let out = StrBuf::with_capacity(j - at + 16);
         out.push_str(s[at:j]);
         loop {
-            if j >= n {
-                self.bad = true;
-                return "";
-            }
+            if j >= n { throw JsonRetry; }
             let c = b[j];
             if c == QUOTE { break; }
-            if c < 0x20u8 {
-                self.bad = true;
-                return "";
-            }
+            if c < 0x20u8 { throw JsonRetry; }
             if c != BSLASH {
-                let k = special(b, j);
+                let k = special(s, j);
                 out.push_str(s[j:k]);
                 j = k;
                 continue;
             }
-            if j + 1 >= n {
-                self.bad = true;
-                return "";
-            }
+            if j + 1 >= n { throw JsonRetry; }
             let e = b[j + 1];
             if e == 0x75u8 {
                 let hi = self.hex4(j);
                 if hi >= 0xDC00u32 {
                     // a lone low surrogate, or no 4 hex digits
-                    if hi <= 0xDFFFu32 || hi > 0xFFFFu32 {
-                        self.bad = true;
-                        return "";
-                    }
+                    if hi <= 0xDFFFu32 || hi > 0xFFFFu32 { throw JsonRetry; }
                 }
                 if hi >= 0xD800u32 && hi <= 0xDBFFu32 {
-                    if j + 7 >= n || b[j + 6] != BSLASH || b[j + 7] != 0x75u8 {
-                        self.bad = true;
-                        return "";
-                    }
+                    if j + 7 >= n || b[j + 6] != BSLASH || b[j + 7] != 0x75u8 { throw JsonRetry; }
                     let lo = self.hex4(j + 6);
-                    if lo < 0xDC00u32 || lo > 0xDFFFu32 {
-                        self.bad = true;
-                        return "";
-                    }
+                    if lo < 0xDC00u32 || lo > 0xDFFFu32 { throw JsonRetry; }
                     out.push(char::from_u32(0x10000u32 + ((hi - 0xD800u32) << 10u32) + (lo - 0xDC00u32)) ?? '\0');
                     j += 12;
                 } else {
@@ -263,14 +345,11 @@ impl Parser {
                 '\r'
             } else if e == 0x74u8 {
                 '\t'
-            } else {
-                self.bad = true;
-                return "";
-            };
+            } else { throw JsonRetry; };
             out.push(ch);
             j += 2;
         }
-        self.i = j + 1;
+        self.at[POS] = j + 1;
         out.to_str()
     }
 
@@ -289,24 +368,24 @@ impl Parser {
     }
 
     /// `-? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?`
-    fn number(ref self) -> Value {
+    pub(pkg) fn number(self) throws (JsonRetry) -> Num {
         let s = self.s;
         let b = s.as_bytes();
         let n = b.len();
-        let at = self.i;
-        let neg = b[at] == 0x2Du8;
+        let at = self.at[POS];
+        let neg = self.peek() == 0x2Du8;
         let int_start = if neg { at + 1 } else { at };
         // the digits as a u64, exact up to 19 of them
-        let (j, m) = digits(b, int_start, 0u64);
-        if j == int_start { return self.fail(); }
-        if b[int_start] == 0x30u8 && j - int_start > 1 { return self.fail(); }
+        let (j, m) = digits(s, int_start, 0u64);
+        if j == int_start { throw JsonRetry; }
+        if b[int_start] == 0x30u8 && j - int_start > 1 { throw JsonRetry; }
         let nd = j - int_start;
         let is_float = false;
         let frac = 0i64;
         if j < n && b[j] == 0x2Eu8 {
             is_float = true;
-            let (k, m2) = digits(b, j + 1, m);
-            if k == j + 1 { return self.fail(); }
+            let (k, m2) = digits(s, j + 1, m);
+            if k == j + 1 { throw JsonRetry; }
             frac = (k - j - 1) as i64;
             nd += k - j - 1;
             m = m2;
@@ -321,43 +400,44 @@ impl Parser {
                 eneg = b[j] == 0x2Du8;
                 j += 1;
             }
-            let (k, e) = digits(b, j, 0u64);
-            if k == j { return self.fail(); }
+            let (k, e) = digits(s, j, 0u64);
+            if k == j { throw JsonRetry; }
             // past 19 digits the value is out of range or 0 anyway
             exp = if k - j > 18 { 100000i64 } else { e.min(100000u64) as i64 };
             if eneg { exp = -exp; }
             j = k;
         }
-        self.i = j;
+        self.at[POS] = j;
         if !is_float {
-            if j - int_start == 1 && neg && m == 0u64 { return Value::Float(-0.0); }
+            if j - int_start == 1 && neg && m == 0u64 { return Num::Float(-0.0); }
             if j - int_start > 18 {
-                return Value::Int(try s[at:j].parse::<Int>() catch _ { return self.fail(); });
+                return Num::Big(try s[at:j].parse::<Int>() catch _ { throw JsonRetry; });
             }
             let v = m as i64;
-            return Value::Int(Int::from_i64(if neg { -v } else { v }));
+            return Num::Small(if neg { -v } else { v });
         }
         if nd <= 19 {
             let e10 = exp - frac;
-            if m == 0u64 { return Value::Float(if neg { -0.0 } else { 0.0 }); }
+            if m == 0u64 { return Num::Float(if neg { -0.0 } else { 0.0 }); }
             // exact digits and power of ten: one rounding
             if m <= 9007199254740992u64 && e10 >= -22i64 && e10 <= 22i64 {
                 let x = m as f64;
                 x = if e10 >= 0i64 { x * POW10[e10 as usize] } else { x / POW10[(-e10) as usize] };
-                return Value::Float(if neg { -x } else { x });
+                return Num::Float(if neg { -x } else { x });
             }
             if let bits: u64 = eisel_lemire(m, e10) {
                 let x = f64::from_bits(bits);
-                return Value::Float(if neg { -x } else { x });
+                return Num::Float(if neg { -x } else { x });
             }
         }
-        Value::Float(try s[at:j].parse::<f64>() catch _ { return self.fail(); })
+        Num::Float(try s[at:j].parse::<f64>() catch _ { throw JsonRetry; })
     }
 }
 
 /// The decimal digits from `j`: where they end, and `m` with them
 /// appended (wrapping past 19 digits).
-fn digits(b: Slice<u8>, j: usize, m: u64) -> (usize, u64) {
+fn digits(s: str, j: usize, m: u64) -> (usize, u64) {
+    let b = s.as_bytes();
     let n = b.len();
     let i = j;
     while i < n {

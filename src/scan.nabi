@@ -1,0 +1,40 @@
+//! Where the plain part of a string ends: the reader and the writer both
+//! handle everything before it as one piece.
+
+/// The bytes a string cannot hold as they are: `"`, `\\` and controls.
+const SPECIAL: [bool; 256] = table();
+
+const fn table() -> [bool; 256] {
+    let t = [false; 256];
+    for c in 0..32 { t[c] = true; }
+    t[0x22] = true;
+    t[0x5C] = true;
+    t
+}
+
+#[inline(always)]
+pub(pkg) fn is_special(c: u8) -> bool { SPECIAL[c as usize] }
+
+/// The first special byte of `s` from `at` on, or `s.len()`.
+pub(pkg) fn special(s: str, at: usize) -> usize {
+    let b = s.as_bytes();
+    let n = b.len();
+    // most strings are short: setting up the vector loop costs more, and
+    // a table keeps this one scalar
+    let near = n.min(at + 24);
+    while at < near {
+        if is_special(b[at]) { return at; }
+        at += 1;
+    }
+    if at >= n { return n; }
+    // a loop over a whole slice from 0 is the form the compiler vectorizes
+    let rest = b[at:n];
+    let k = rest.len();
+    let i = 0usize;
+    while i < k {
+        let c = rest[i];
+        if (c == 0x22u8) | (c == 0x5Cu8) | (c < 0x20u8) { return at + i; }
+        i += 1;
+    }
+    n
+}

@@ -1,94 +1,187 @@
-//! JSON text of a `Value`: compact or indented.
+//! JSON text of a `Value` or a typed value: compact or indented.
 
 use pkg::Value;
+use pkg::scan::{is_special, special};
+
+/// A document being written by `to_str` / `to_pretty`: what
+/// `ToJson::write_json` puts its value into. Copies share the text.
+pub struct JsonWriter {
+    out: StrBuf;
+    /// Spaces per level with each member on its own line; 0 is compact.
+    indent: usize;
+    /// Open containers, counted only when indenting.
+    level: List<usize>;
+}
 
 /// `v` into `out`; `indent` > 0 puts each member on its own line,
 /// `indent` spaces per level (`level` is the current one).
 pub fn value(out: StrBuf, v: Value, indent: usize, level: usize) {
-    match v {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if b { "true" } else { "false" }),
-        Value::Int(n) => {
-            // i64 formatting is cheaper than `int`'s
-            if let v: i64 = n.to_i64() { out.push_str(f"{v}"); } else { out.push_str(f"{n}"); }
-        },
-        Value::Float(x) => decimal(out, x),
-        Value::Str(s) => string(out, s),
-        Value::Array(xs) => {
-            if xs.is_empty() {
-                out.push_str("[]");
-                return;
-            }
-            out.push('[');
-            let first = true;
-            for x in xs {
-                if !first { out.push(','); }
-                first = false;
-                if indent > 0 { newline(out, indent, level + 1); }
-                value(out, x, indent, level + 1);
-            }
-            if indent > 0 { newline(out, indent, level); }
-            out.push(']');
-        },
-        Value::Object(m) => {
-            if m.is_empty() {
-                out.push_str("{}");
-                return;
-            }
-            out.push('{');
-            let first = true;
-            for (k, x) in m {
-                if !first { out.push(','); }
-                first = false;
-                if indent > 0 { newline(out, indent, level + 1); }
-                string(out, k);
-                out.push_str(if indent > 0 { ": " } else { ":" });
-                value(out, x, indent, level + 1);
-            }
-            if indent > 0 { newline(out, indent, level); }
-            out.push('}');
-        },
-    }
+    let w = JsonWriter { out: out, indent: indent, level: [level] };
+    w.value(v);
 }
 
 const SPACES: str = "                                                                ";
 
-/// A new line, `level` times `indent` (not 0) spaces in.
-fn newline(out: StrBuf, indent: usize, level: usize) {
-    out.push('\n');
-    let n = indent * level;
-    while n > 0 {
-        let k = n.min(SPACES.len());
-        out.push_str(SPACES[:k]);
-        n -= k;
+impl JsonWriter {
+    pub(pkg) fn new(indent: usize) -> JsonWriter {
+        JsonWriter { out: StrBuf::new(), indent: indent, level: [0] }
+    }
+
+    pub(pkg) fn finish(self) -> str { self.out.to_str() }
+
+    /// Write `v` as the next value.
+    pub fn value(self, v: Value) {
+        match v {
+            Value::Null => self.null(),
+            Value::Bool(b) => self.bool(b),
+            Value::Int(n) => self.big(n),
+            Value::Float(x) => self.decimal(x),
+            Value::Str(s) => self.string(s),
+            Value::Array(xs) => self.array(xs),
+            Value::Object(m) => self.object(m),
+        }
+    }
+
+    // Apart from `value`: a large frame is not set up for the others.
+    fn array(self, xs: List<Value>) {
+        self.open('[');
+        let first = true;
+        for x in xs {
+            self.item(first);
+            first = false;
+            self.value(x);
+        }
+        self.close(']', first);
+    }
+
+    fn object(self, m: Dict<str, Value>) {
+        self.open('{');
+        let first = true;
+        for (k, x) in m {
+            self.item(first);
+            first = false;
+            self.string(k);
+            self.colon();
+            self.value(x);
+        }
+        self.close('}', first);
+    }
+
+    #[inline(always)]
+    pub(pkg) fn null(self) { self.out.push_str("null"); }
+    pub(pkg) fn bool(self, b: bool) { self.out.push_str(if b { "true" } else { "false" }); }
+    #[inline(always)]
+    pub(pkg) fn string(self, s: str) { string(self.out, s); }
+    #[inline(always)]
+    pub(pkg) fn decimal(self, x: f64) { decimal(self.out, x); }
+
+    #[inline(always)]
+    pub(pkg) fn signed(self, n: i64) {
+        if n < 0 {
+            self.out.push('-');
+            digits(self.out, (n as u64).wrapping_neg(), 1);
+        } else {
+            digits(self.out, n as u64, 1);
+        }
+    }
+
+    #[inline(always)]
+    pub(pkg) fn unsigned(self, n: u64) { digits(self.out, n, 1); }
+
+    pub(pkg) fn big(self, n: int) {
+        if let v: i64 = n.to_i64() { self.signed(v); } else { self.out.push_str(f"{n}"); }
+    }
+
+    /// Start a container with `c`.
+    #[inline(always)]
+    pub(pkg) fn open(self, c: char) {
+        self.out.push(c);
+        if self.indent > 0 { self.level[0] += 1; }
+    }
+
+    /// Before each item or member.
+    #[inline(always)]
+    pub(pkg) fn item(self, first: bool) {
+        if !first { self.out.push(','); }
+        if self.indent > 0 { self.newline(); }
+    }
+
+    /// Between a key and its value.
+    #[inline(always)]
+    pub(pkg) fn colon(self) { self.out.push_str(if self.indent > 0 { ": " } else { ":" }); }
+
+    /// Before the value of the first member: `text` is `"name":`, a name
+    /// that needs no escapes.
+    #[inline(always)]
+    pub(pkg) fn first(self, text: str) {
+        if self.indent == 0 { self.out.push_str(text); } else { self.member(text, true); }
+    }
+
+    /// Before the value of any other member: `text` is `,"name":`.
+    #[inline(always)]
+    pub(pkg) fn then(self, text: str) {
+        if self.indent == 0 { self.out.push_str(text); } else { self.member(text[1:], false); }
+    }
+
+    fn member(self, text: str, first: bool) {
+        self.item(first);
+        self.out.push_str(text);
+        self.out.push(' ');
+    }
+
+    /// Before item `k` of an array of a fixed length.
+    pub(pkg) fn item_of(self, k: usize) {
+        if k == 0 { self.open('['); }
+        self.item(k == 0);
+    }
+
+    /// The end of an array after its `n` items.
+    pub(pkg) fn end_items(self, n: usize) {
+        if n == 0 { self.open('['); }
+        self.close(']', n == 0);
+    }
+
+    /// End a container with `c`; `empty` when it got no items.
+    #[inline(always)]
+    pub(pkg) fn close(self, c: char, empty: bool) {
+        if self.indent > 0 {
+            self.level[0] -= 1;
+            if !empty { self.newline(); }
+        }
+        self.out.push(c);
+    }
+
+    fn newline(self) {
+        self.out.push('\n');
+        let n = self.indent * self.level[0];
+        while n > 0 {
+            let k = n.min(SPACES.len());
+            self.out.push_str(SPACES[:k]);
+            n -= k;
+        }
     }
 }
 
-/// The first byte of `b[at..]` that a JSON string must escape, or
-/// `b.len()`.
-fn escape_at(b: Slice<u8>, at: usize) -> usize {
-    let n = b.len();
-    if at >= n { return n; }
-    if n - at < 32 {
-        // short (keys, most values): setting up the vector loop costs more
-        let i = at;
-        while i < n {
-            let c = b[i];
-            if c == 0x22u8 || c == 0x5Cu8 || c < 0x20u8 { return i; }
-            i += 1;
-        }
-        return n;
+/// `n` in decimal, at least `width` (1 to 8) digits.
+fn digits(out: StrBuf, n: u64, width: i32) {
+    if n >= 100000000u64 {
+        digits(out, n / 100000000u64, 1);
+        n %= 100000000u64;
+        width = 8;
     }
-    // a loop over a whole slice from 0 is the form the compiler vectorizes
-    let s = b[at:n];
-    let k = s.len();
-    let i = 0usize;
-    while i < k {
-        let c = s[i];
-        if (c == 0x22u8) | (c == 0x5Cu8) | (c < 0x20u8) { return at + i; }
-        i += 1;
+    // up to 8 digits, the first one in the low byte
+    let text = 0u64;
+    let k = 0;
+    while n > 0u64 || k < width {
+        text = (text << 8u64) | (0x30u64 + n % 10u64);
+        n /= 10u64;
+        k += 1;
     }
-    n
+    while k > 0 {
+        unsafe { out.push_byte(text as u8); }
+        text >>= 8u64;
+        k -= 1;
+    }
 }
 
 /// `s` quoted: `"` `\` and control characters escaped, the rest as is.
@@ -96,52 +189,78 @@ pub fn string(out: StrBuf, s: str) {
     out.push('"');
     let b = s.as_bytes();
     let n = b.len();
-    let i = escape_at(b, 0);
-    if i == n {
-        out.push_str(s);
-        out.push('"');
-        return;
-    }
-    let from = 0usize;
-    while i < n {
-        out.push_str(s[from:i]);
-        let c = b[i];
-        if c == 0x22u8 {
-            out.push_str("\\\"");
-        } else if c == 0x5Cu8 {
-            out.push_str("\\\\");
-        } else if c == 0x0Au8 {
-            out.push_str("\\n");
-        } else if c == 0x0Du8 {
-            out.push_str("\\r");
-        } else if c == 0x09u8 {
-            out.push_str("\\t");
-        } else if c == 0x08u8 {
-            out.push_str("\\b");
-        } else if c == 0x0Cu8 {
-            out.push_str("\\f");
-        } else {
-            out.push_str("\\u00");
-            let hex = "0123456789abcdef";
-            unsafe {
-                out.push_byte(hex.byte((c >> 4u8) as usize));
-                out.push_byte(hex.byte((c & 15u8) as usize));
-            }
+    let at = 0usize;
+    if n < 32 {
+        // short (keys, most values): cheaper by the byte than as a piece
+        while at < n {
+            let c = b[at];
+            if is_special(c) { break; }
+            unsafe { out.push_byte(c); }
+            at += 1;
         }
-        from = i + 1;
-        i = escape_at(b, from);
     }
-    out.push_str(s[from:]);
+    while at < n {
+        let i = special(s, at);
+        out.push_str(s[at:i]);
+        if i < n { escape(out, b[i]); }
+        at = i + 1;
+    }
     out.push('"');
+}
+
+/// `c`, a special byte, escaped.
+fn escape(out: StrBuf, c: u8) {
+    if c == 0x22u8 {
+        out.push_str("\\\"");
+    } else if c == 0x5Cu8 {
+        out.push_str("\\\\");
+    } else if c == 0x0Au8 {
+        out.push_str("\\n");
+    } else if c == 0x0Du8 {
+        out.push_str("\\r");
+    } else if c == 0x09u8 {
+        out.push_str("\\t");
+    } else if c == 0x08u8 {
+        out.push_str("\\b");
+    } else if c == 0x0Cu8 {
+        out.push_str("\\f");
+    } else {
+        out.push_str("\\u00");
+        let hex = "0123456789abcdef";
+        unsafe {
+            out.push_byte(hex.byte((c >> 4u8) as usize));
+            out.push_byte(hex.byte((c & 15u8) as usize));
+        }
+    }
 }
 
 /// `float_text(x)` into `out`.
 fn decimal(out: StrBuf, x: f64) {
     if !x.is_finite() { panic("NaN/infinity has no JSON form"); }
     let a = x.abs();
-    let t = if a != 0.0 && (a < 1e-6 || a >= 1e21) { f"{x:e}" } else { f"{x}" };
-    out.push_str(t);
-    if !t.contains(".") && !t.contains("e") { out.push_str(".0"); }
+    if a != 0.0 && (a < 1e-6 || a >= 1e21) {
+        out.push_str(f"{x:e}");
+        return;
+    }
+    // A number of at most 15 digits is the only one that short for its
+    // `f64`, so it is the shortest: no search for up to 6 decimals.
+    let m = a * 1e6;
+    if m < 1e15 && m == m.trunc() && m / 1e6 == a {
+        let n = m as u64;
+        if x.is_sign_negative() { out.push('-'); }
+        digits(out, n / 1000000u64, 1);
+        out.push('.');
+        let frac = n % 1000000u64;
+        let width = 6;
+        while width > 1 && frac % 10u64 == 0u64 {
+            frac /= 10u64;
+            width -= 1;
+        }
+        digits(out, frac, width);
+        return;
+    }
+    out.push_str(f"{x}");
+    if x == x.trunc() { out.push_str(".0"); }
 }
 
 /// The shortest digits that read back as `x`, with a `.0` or an exponent
